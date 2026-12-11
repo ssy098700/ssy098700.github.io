@@ -371,29 +371,57 @@ function Settings({ctx,onClose}){
 }
 
 /* ================= 데이터 저장소 ================= */
+/* 저장 방식 (2026-12-11 수정): 창 여러 개·핸드폰에서 같이 써도 서로 지우지 않게
+   저장할 때마다 서버의 최신 내용을 먼저 받아서, 그 위에 이번 변경만 적용한다. */
+const uid=()=>Math.random().toString(36).slice(2,10)+Date.now().toString(36)
+const keyOf=t=>t.id||('t:'+String(t.text||'').trim())
+function findIn(list,t){ const k=keyOf(t); let i=list.findIndex(x=>keyOf(x)===k); if(i<0&&!t.id) i=list.findIndex(x=>String(x.text||'').trim()===String(t.text||'').trim()); if(i<0&&t.id) i=list.findIndex(x=>!x.id&&String(x.text||'').trim()===String(t.text||'').trim()); return i }
+async function dbGetRow(dk){
+  const r=await fetch(`${SB_URL}/rest/v1/worklog?select=*&date_key=eq.${dk}`,{headers:H})
+  if(!r.ok) throw new Error('load '+r.status); const d=await r.json(); return Array.isArray(d)&&d[0]?d[0]:null
+}
 function useStore(notify){
   const [rows,setRowsState]=useState([])
   const ref=useRef([])
+  const queue=useRef(Promise.resolve())
   const setRows=fn=>{ ref.current=typeof fn==='function'?fn(ref.current):fn; setRowsState(ref.current) }
   const get=dk=>ref.current.find(r=>r.date_key===dk)
-  async function save(dateKey,tasks,notes){
-    const ex=get(dateKey)
-    const payload={week_key:weekStart(parseD(dateKey)),date_key:dateKey,tasks,notes:notes!=null?notes:(ex?.notes||''),updated_at:new Date().toISOString()}
-    setRows(p=>ex?p.map(r=>r.date_key===dateKey?{...r,...payload}:r):[...p,payload])
-    const ok=await dbSave(payload); if(!ok) notify('저장이 안 됐어요. 인터넷 연결을 확인해 주세요','err'); return ok
+  const put=row=>setRows(p=>p.some(r=>r.date_key===row.date_key)?p.map(r=>r.date_key===row.date_key?row:r):[...p,row])
+  // 하나씩 차례로: 최신 받기 → 변경 적용 → 저장
+  function mutate(dk,fnTasks,fnNotes){
+    const run=async()=>{
+      let fresh
+      try{ fresh=await dbGetRow(dk) }catch(e){ notify('인터넷 연결을 확인해 주세요. 저장하지 않았어요','err'); return false }
+      const tasks=fnTasks([...(fresh?.tasks||[])].map(t=>t.id?t:{...t,id:uid()}))
+      const notes=fnNotes?fnNotes(fresh?.notes||''):(fresh?.notes||'')
+      const payload={week_key:weekStart(parseD(dk)),date_key:dk,tasks,notes,updated_at:new Date().toISOString()}
+      put(payload)
+      const ok=await dbSave(payload); if(!ok) notify('저장이 안 됐어요. 인터넷 연결을 확인해 주세요','err'); return ok
+    }
+    const p=queue.current.then(run,run); queue.current=p; return p
   }
-  const tasksOf=dk=>[...(get(dk)?.tasks||[])]
+  const local=(dk,fn)=>{ const ex=get(dk); put({...(ex||{week_key:weekStart(parseD(dk)),date_key:dk,notes:''}),tasks:fn([...(ex?.tasks||[])])}) }  // 화면 먼저 반영
+  const taskAt=(dk,i)=>(get(dk)?.tasks||[])[i]
   return {
-    rows,get,save,
+    rows,get,
+    // carryOver 전용: 최신 목록 앞에 없는 것만 붙임
+    save:(dk,_t,_n,add)=>mutate(dk,t=>[...add.filter(x=>!t.some(y=>String(y.text||'').trim()===String(x.text||'').trim())).map(x=>({...x,id:uid()})),...t]),
     async load(){ const d=await dbLoadAll(); setRows(d); return d },
-    async addTasks(dk,items){ if(!items.length) return; await save(dk,[...tasksOf(dk),...items]); if(items.length>1) notify(`${items.length}개 추가했어요`) },
-    async updateTask(dk,i,patch){ const t=tasksOf(dk); if(!t[i]) return; t[i]={...t[i],...patch}; await save(dk,t) },
-    async deleteTask(dk,i){ const t=tasksOf(dk); const [rm]=t.splice(i,1); await save(dk,t)
-      notify('삭제했어요','ok',async()=>{ const tt=tasksOf(dk); tt.splice(Math.min(i,tt.length),0,rm); await save(dk,tt) }) },
-    async reorder(dk,from,to){ if(from===to) return; const t=tasksOf(dk); const [m]=t.splice(from,1); t.splice(to>from?to-1:to,0,m); await save(dk,t) },
-    async moveTask(from,i,to){ if(from===to) return; const s=tasksOf(from); const [m]=s.splice(i,1); if(!m) return
-      await save(from,s); await save(to,[...tasksOf(to),{...m,carriedFrom:m.carriedFrom||from}]); notify(`${fmtDate(to)}로 옮겼어요`) },
-    async saveExtra(dk,extra){ await save(dk,tasksOf(dk),JSON.stringify(extra)) },
+    async addTasks(dk,items){ if(!items.length) return; items=items.map(t=>({...t,id:uid()})); local(dk,t=>[...t,...items])
+      await mutate(dk,t=>[...t,...items]); if(items.length>1) notify(`${items.length}개 추가했어요`) },
+    async updateTask(dk,i,patch){ const old=taskAt(dk,i); if(!old) return; local(dk,t=>{t[i]={...t[i],...patch};return t})
+      await mutate(dk,t=>{ const j=findIn(t,old); if(j>=0) t[j]={...t[j],...patch}; return t }) },
+    async deleteTask(dk,i){ const rm=taskAt(dk,i); if(!rm) return; local(dk,t=>{t.splice(i,1);return t})
+      await mutate(dk,t=>{ const j=findIn(t,rm); if(j>=0) t.splice(j,1); return t })
+      notify('삭제했어요','ok',()=>mutate(dk,t=>{ t.splice(Math.min(i,t.length),0,rm); return t })) },
+    async reorder(dk,from,to){ if(from===to) return; const m=taskAt(dk,from), target=taskAt(dk,to); if(!m) return
+      local(dk,t=>{const [x]=t.splice(from,1); t.splice(to>from?to-1:to,0,x); return t})
+      await mutate(dk,t=>{ const a=findIn(t,m); if(a<0) return t; const [x]=t.splice(a,1); let b=target?findIn(t,target):t.length; if(b<0) b=t.length; t.splice(b,0,x); return t }) },
+    async moveTask(from,i,to){ if(from===to) return; const m=taskAt(from,i); if(!m) return
+      local(from,t=>{t.splice(i,1);return t})
+      await mutate(from,t=>{ const j=findIn(t,m); if(j>=0) t.splice(j,1); return t })
+      await mutate(to,t=>[...t,{...m,carriedFrom:m.carriedFrom||from}]); notify(`${fmtDate(to)}로 옮겼어요`) },
+    async saveExtra(dk,extra){ await mutate(dk,t=>t,()=>JSON.stringify(extra)) },
   }
 }
 
@@ -428,11 +456,15 @@ function App(){
       .forEach(text=>push({text,tag:'기타',done:false,highlight:'#FF5A5F',fromPriority:true,carriedFrom:prev.date_key}))
     ;(prev.tasks||[]).filter(t=>!t.done&&!t.fromRoutine).forEach(t=>push({...t,done:false,doneAt:null,carriedFrom:t.carriedFrom||prev.date_key}))
     if(!add.length){ mark(); return }
-    if(await store.save(today,[...add,...cur])){ mark(); notify(`지난 근무일에서 ${add.length}개를 오늘로 가져왔어요`) }
+    if(await store.save(today,null,null,add)){ mark(); notify(`지난 근무일에서 ${add.length}개를 오늘로 가져왔어요`) }
   }
   // 예전 버전에서 쓰던 샵도라·루틴 체크 기록은 이 PC에서 정리
   useEffect(()=>{ try{ Object.keys(localStorage).filter(k=>/^d2c:(shopdora|routineCheck:|routineTemplate|notion)/.test(k)).forEach(k=>localStorage.removeItem(k)) }catch(e){} },[])
   useEffect(()=>{ (async()=>{ try{ await store.load() }catch(e){ notify('데이터를 못 불러왔어요. 새로고침해 주세요','err') } setLoading(false) })() },[])
+  useEffect(()=>{ const typing=()=>['INPUT','TEXTAREA'].includes(document.activeElement?.tagName)
+    const refresh=()=>{ if(document.visibilityState==='visible'&&!typing()) store.load().catch(()=>{}) }
+    window.addEventListener('focus',refresh); document.addEventListener('visibilitychange',refresh); const t=setInterval(refresh,30000)
+    return()=>{ window.removeEventListener('focus',refresh); document.removeEventListener('visibilitychange',refresh); clearInterval(t) } },[])
   useEffect(()=>{ if(!loading) carryOver() },[loading])
   useEffect(()=>{ const t=setInterval(()=>{ if(!loading&&LS.getRaw('d2c:carryCheckDate','')!==toDate()){ carryOver(); setDate(toDate()) } },60000); return()=>clearInterval(t) },[loading,store.rows])
 
